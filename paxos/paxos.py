@@ -1,5 +1,3 @@
-
-
 import threading
 import queue
 import time
@@ -19,15 +17,14 @@ LOG.setLevel(logging.CRITICAL)
 
 config = {
     "num_nodes": 9,
-    "nodes_per_cluster": 3,  # Each cluster has 3 nodes
+    "nodes_per_cluster": 3,
     "num_clients": 10,
-    "base_leader_timeout_ms": 1000,  # 1 second normal timer (was 1.5s)
-    "election_window_s": 1.5,  # 1.5 seconds prepare timer (was 2s)
+    "base_leader_timeout_ms": 1000,  # 1 second normal timer
+    "election_window_s": 1.5,  # 1.5 seconds prepare timer
     "client_timeout_ms": 500,
-    "command_processing_delay_s": 0.1,  # Reduced delay
+    "command_processing_delay_s": 0.1, 
     "default_balance": 10,
     }
-# Quorum is per-cluster: 2 out of 3 nodes
 config["quorum_size"] = config["nodes_per_cluster"] // 2 + 1  # 2 for 3-node clusters
 
 # Message types
@@ -110,7 +107,7 @@ class PaxosNode:
         self.config = cfg
         self.storage = storage
         
-        # Cluster configuration - CRITICAL for multi-cluster operation
+        # Cluster configuration
         self.cluster_id = cluster_id
         self.cluster_nodes = cluster_nodes if cluster_nodes else list(range(1, cfg["num_nodes"] + 1))
 
@@ -191,6 +188,40 @@ class PaxosNode:
             self._recover_from_storage()
 
     def _recover_from_storage(self):
+        
+        try:
+            st, last_slot, last_seq = self.storage.get_state_and_last_slot()
+            self.state.update(st)
+            self.last_executed_slot = last_slot
+
+            # Ensure next_slot is at least last_executed_slot+1
+            self.next_slot = max(self.next_slot, self.last_executed_slot + 1)
+
+            # Load accepted entries
+            accepted_raw = self.storage.load_accepted()
+            for slot, (seq, phase, ballot, value) in accepted_raw.items():
+                self.accepted[slot] = (seq, phase, ballot, value)
+
+            # Load committed entries
+            committed_raw = self.storage.load_committed()
+            for slot, (seq, phase, value) in committed_raw.items():
+                self.committed[slot] = (seq, phase, value)
+
+            # Ensure next_seq is at least the maximum seen seq + 1
+            max_seq = 0
+            for v in list(self.accepted.values()) + list(self.committed.values()):
+                try:
+                    s = int(v[0]) if v and v[0] is not None else 0
+                    if s > max_seq:
+                        max_seq = s
+                except Exception:
+                    pass
+            self.next_seq = max(self.next_seq, max_seq + 1)
+
+            LOG.info(f"n{self.node_id}: recovered state - last_slot={last_slot}, next_slot={self.next_slot}")
+        except Exception:
+            LOG.exception(f"n{self.node_id}: storage recovery failed")
+
         try:
             st, last_slot, last_seq = self.storage.get_state_and_last_slot()
             self.state.update(st)
@@ -390,7 +421,7 @@ class PaxosNode:
                     self._handle_prepare_timer_timeout()
                     continue
             
-            # TIMER 1: Normal Timer
+            # Normal Timer
             with self._lock:
                 timer_start = self.normal_timer_start
                 has_pending = len(self.pending_slots) > 0
@@ -449,16 +480,10 @@ class PaxosNode:
         timed_out = []
         with self._lock:
             for txn_id, state in self.pending_2pc.items():
-                # Only timeout if BOTH conditions are false:
-                # 1. Coordinator prepare phase not complete (haven't replicated P locally)
-                # 2. Haven't received PREPARED from participant
-                # Once EITHER is true and eventually BOTH become true, we proceed to commit
-                # Once we have received PREPARED, we CANNOT abort (must commit)
                 if state.get("status") == "preparing":
                     # If we've received PREPARED from participant, we MUST commit
-                    # Cannot abort even on timeout
                     if state.get("prepared_received"):
-                        continue  # Don't timeout - must proceed to commit
+                        continue 
                     
                     # Check if it's been too long without PREPARED
                     start_time = state.get("start_time", now)
@@ -526,7 +551,6 @@ class PaxosNode:
             self.pending_slots.clear()
             
             # New ballot must be higher than highest_promised
-            # Use the larger of: current epoch+1 or highest_promised epoch+1
             min_epoch = self.epoch + 1
             if self.highest_promised:
                 min_epoch = max(min_epoch, self.highest_promised[0] + 1)
@@ -1558,8 +1582,10 @@ class PaxosNode:
         # Handle NO-OP
         if isinstance(txn, tuple) and txn and txn[0] == "NO-OP":
             LOG.info(f"n{self.node_id}: executed NO-OP for slot={slot}")
+            # NO-OP: Only persist to storage on commit, not on accept/prepare
             if self.storage:
                 try:
+                    self.storage.save_committed(slot, seq, phase, ("NO-OP",))
                     self.storage.apply_commit(slot, seq, phase, ("NO-OP",), self.config.get("default_balance", 10))
                 except Exception:
                     pass
@@ -1574,77 +1600,24 @@ class PaxosNode:
             src = dst = amt = 0
         
         default_bal = self.config.get("default_balance", 10)
-        if phase == 'C':
-            LOG.info(f"n{self.node_id}: executing 2PC COMMIT for slot={slot} seq={seq} txn_id={txn_id}")
-            
-            # Clear WAL
-            self._clear_wal(txn_id)
-            
-            # If we're participant, credit receiver now
-            if is_participant and self._get_cluster_for_key(dst) == self.cluster_id:
-                dst_bal = self.state.get(dst, default_bal)
-                self.state[dst] = dst_bal + amt
-                LOG.info(f"n{self.node_id}: credited {dst}: {dst_bal} -> {dst_bal + amt}")
-                
-                # Release lock on receiver
-                self._release_locks([dst], txn_id)
-            
-            # If we're coordinator, just release lock on sender
-            elif txn_id in self.pending_2pc:
-                self._release_locks([src], txn_id)
-            
-            if self.storage:
-                self.storage.apply_commit(slot, seq, phase, value, default_bal)
-            
-            # Mark coordinator as prepared for commit (for leader)
-            if txn_id in self.pending_2pc and self.is_leader:
-                state = self.pending_2pc[txn_id]
-                state["coordinator_prepared"] = True
-                if state.get("prepared_received"):
-                    self._start_2pc_commit_phase(txn_id)
-            
-            return
-        elif phase == 'A':
-            LOG.info(f"n{self.node_id}: executing 2PC ABORT for slot={slot} seq={seq} txn_id={txn_id}")
-            
-            # Undo using WAL
-            self._undo_wal(txn_id)
-            
-            # Release locks
-            if is_participant and dst:
-                self._release_locks([dst], txn_id)
-            elif src:
-                self._release_locks([src], txn_id)
-            
-            if self.storage:
-                self.storage.apply_commit(slot, seq, phase, value, default_bal)
-            
-            # Clean up participant state
-            if txn_id in self.participant_2pc:
-                self.participant_2pc.pop(txn_id, None)
-            
-            return
-        elif phase == 'P':
+        
+        if phase == 'P':
             LOG.info(f"n{self.node_id}: executing 2PC PREPARE for slot={slot} seq={seq} txn_id={txn_id}")
             
-            # Coordinator: debit sender
+            # Coordinator: Log to in-memory WAL but DON'T modify state
             if not is_participant and self._get_cluster_for_key(src) == self.cluster_id:
                 src_bal = self.state.get(src, default_bal)
                 new_bal = src_bal - amt
                 
-                # Log to WAL for potential undo
+                # Log to in-memory WAL only - NO STATE CHANGE, NO DB WRITE
                 self._log_wal(txn_id, src, src_bal, new_bal)
-                
-                # Apply debit
-                self.state[src] = new_bal
-                LOG.info(f"n{self.node_id}: debited {src}: {src_bal} -> {new_bal}")
+                LOG.info(f"n{self.node_id}: logged PREPARE to in-memory WAL for {src}: {src_bal} -> {new_bal} (NO state or DB change)")
             
-            # Participant: just record, don't credit yet
+            # Participant: just record, don't do anything
             elif is_participant:
                 LOG.info(f"n{self.node_id}: participant PREPARE complete, waiting for COMMIT")
             
-            if self.storage:
-                self.storage.apply_commit(slot, seq, phase, value, default_bal)
+            # NO STORAGE WRITE FOR PREPARE PHASE
             
             # Mark coordinator's prepare as done
             if txn_id in self.pending_2pc and self.is_leader:
@@ -1662,6 +1635,68 @@ class PaxosNode:
                 })
             
             return
+        
+        elif phase == 'C':
+            LOG.info(f"n{self.node_id}: executing 2PC COMMIT for slot={slot} seq={seq} txn_id={txn_id}")
+            
+            # Clear in-memory WAL - no longer need undo capability
+            self._clear_wal(txn_id)
+            
+            # Coordinator: Apply the debit
+            if not is_participant and self._get_cluster_for_key(src) == self.cluster_id:
+                src_bal = self.state.get(src, default_bal)
+                new_bal = src_bal - amt
+                self.state[src] = new_bal
+                LOG.info(f"n{self.node_id}: COMMIT - debited {src}: {src_bal} -> {new_bal}")
+            
+            # Participant: Apply the credit
+            if is_participant and self._get_cluster_for_key(dst) == self.cluster_id:
+                dst_bal = self.state.get(dst, default_bal)
+                new_bal = dst_bal + amt
+                self.state[dst] = new_bal
+                LOG.info(f"n{self.node_id}: COMMIT - credited {dst}: {dst_bal} -> {new_bal}")
+                
+                # Release lock on receiver
+                self._release_locks([dst], txn_id)
+            
+            # Release coordinator's lock on sender
+            if not is_participant:
+                self._release_locks([src], txn_id)
+            
+            # ONLY NOW PERSIST TO SQLITE - COMMIT PHASE ONLY
+            if self.storage:
+                self.storage.save_committed(slot, seq, phase, value)
+                self.storage.apply_commit(slot, seq, phase, value, default_bal)
+            
+            # Mark coordinator as prepared for commit (for leader)
+            if txn_id in self.pending_2pc and self.is_leader:
+                state = self.pending_2pc[txn_id]
+                state["coordinator_prepared"] = True
+                if state.get("prepared_received"):
+                    self._start_2pc_commit_phase(txn_id)
+            
+            return
+            
+        elif phase == 'A':
+            LOG.info(f"n{self.node_id}: executing 2PC ABORT for slot={slot} seq={seq} txn_id={txn_id}")
+            
+            # Undo using in-memory WAL - restore any tentative changes
+            self._undo_wal(txn_id)
+            
+            # Release locks
+            if is_participant and dst:
+                self._release_locks([dst], txn_id)
+            elif src:
+                self._release_locks([src], txn_id)
+            
+            # NO STORAGE WRITE FOR ABORT PHASE
+            
+            # Clean up participant state
+            if txn_id in self.participant_2pc:
+                self.participant_2pc.pop(txn_id, None)
+            
+            return
+        
         LOG.info(f"n{self.node_id}: executing INTRA-SHARD for slot={slot} seq={seq}")
         
         if isinstance(txn, dict) and txn.get("type") == "WRITE":
@@ -1669,10 +1704,11 @@ class PaxosNode:
             dst_bal = self.state.get(dst, default_bal)
             
             if src_bal >= amt:
+                # ONLY CHANGE STATE HERE - this is the commit point
                 self.state[src] = src_bal - amt
                 self.state[dst] = dst_bal + amt
                 result = "success"
-                LOG.info(f"n{self.node_id}: transferred {amt}: {src}({src_bal}->{src_bal-amt}) -> {dst}({dst_bal}->{dst_bal+amt})")
+                LOG.info(f"n{self.node_id}: COMMITTED intra-shard transfer {amt}: {src}({src_bal}->{src_bal-amt}) -> {dst}({dst_bal}->{dst_bal+amt})")
             else:
                 result = "failed"
                 LOG.info(f"n{self.node_id}: insufficient balance {src_bal} < {amt}")
@@ -1683,8 +1719,10 @@ class PaxosNode:
             # Clear from processing set
             self.processing_txns.discard(txn_id)
             
+            # ONLY PERSIST TO SQLITE AFTER STATE CHANGE (THIS IS THE COMMIT)
             if self.storage:
                 try:
+                    self.storage.save_committed(slot, seq, phase, value)
                     applied, res = self.storage.apply_commit(slot, seq, phase, value, default_bal)
                 except Exception as e:
                     LOG.error(f"n{self.node_id}: storage.apply_commit failed: {e}")

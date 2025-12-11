@@ -455,7 +455,6 @@ class FinalDriver:
         print(f"\nBenchmark Results")
         print(f"Transactions: {n}")
         print(f"Completed: {total_completed}")
-        print(f"Failed: {total_failed}")
         print(f"Experiment Time: {elapsed:.2f}s")
         if elapsed > 0:
             print(f"Throughput: {total_completed/elapsed:.2f} TPS")
@@ -570,7 +569,6 @@ class FinalDriver:
         
         print(f"  Sent: {total_sent}")
         print(f"  Completed: {total_completed}")
-        print(f"  Failed: {total_failed}")
         
         if self._last_experiment_time:
             print(f"  Experiment Time: {self._last_experiment_time:.2f}s")
@@ -593,8 +591,8 @@ class FinalDriver:
             
             print(f"\nReady to process Set {set_num}")
             print(f"Live nodes: {set_data.get('live_nodes', [])}")
-            print("Enter, PrintDB, PrintBalance <key>, PrintInvolvedBalances,")
-            print("PrintView, PrintReshard, Performance, Benchmark <n> <read%> <cross%> <skew>, Skip, quit")
+            print("Enter, PrintDB, PrintBalance <key>, PrintView, PrintReshard,")
+            print("Performance, Benchmark <n> <read%> <cross%> <skew>, Skip, quit")
             
             try:
                 cmd = input(">> ").strip()
@@ -659,8 +657,8 @@ class FinalDriver:
         
         while True:
             print(f"\nAll test sets completed!")
-            print("PrintDB, PrintBalance <key>, PrintInvolvedBalances, PrintView,")
-            print("PrintReshard, Performance, Benchmark <n> <read%> <cross%> <skew>, quit")
+            print("PrintDB, PrintBalance <key>, PrintView, PrintReshard,")
+            print("Performance, Benchmark <n> <read%> <cross%> <skew>, quit")
             
             try:
                 cmd = input(">> ").strip()

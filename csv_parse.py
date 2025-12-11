@@ -1,4 +1,3 @@
-# csv_parse.py (corrected for your CSV format)
 import csv
 import re
 
