@@ -521,7 +521,7 @@ class FinalDriver:
         print()
     
     def PrintView(self):
-        print(f"\nPrintView - NEW-VIEW Messages:")
+        print(f"\nPrintView - NEW-VIEW Message:")
         
         total = 0
         for node_id, node in self.paxos_nodes.items():
@@ -529,12 +529,14 @@ class FinalDriver:
                 total += 1
                 ballot = nv.get("ballot")
                 proposer = nv.get("proposer")
-                log_size = len(nv.get("acceptlog", []))
-                print(f"  n{node_id}: ballot={ballot} proposer={proposer} entries={log_size}")
+                acceptlog = nv.get("acceptlog", [])
+                print(f"  n{node_id}: ballot={ballot} proposer={proposer}")
+                print(f"    acceptlog: {acceptlog}")
         
         if total == 0:
             print("  (no NEW-VIEW messages)")
         print()
+
     
     def PrintReshard(self):
         try:
